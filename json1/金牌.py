@@ -14,7 +14,24 @@ import requests
 sys.path.append('..')
 from base.spider import Spider
 
+# 全局连接池：模块级复用，避免每次请求重复 TCP/TLS 握手
+_SESSION = requests.Session()
+try:
+    requests.packages.urllib3.disable_warnings()
+except Exception:
+    pass
+
 DEFAULT_HOST = 'https://www.x8kb9k8.com'
+# 备选网址：按顺序轮询，单站 SITE_TIMEOUT 秒内无有效响应就自动切下一个；
+# 成功后记住该站，下次请求优先从它开始，避免每次都从第一个慢慢试。
+HOSTS = [
+    'https://crs84e.com',
+    'https://www.610pkea.com',
+    'https://m.sizhengxt.com',
+    'https://www.x8kb9k8.com',
+    'https://m.jiabaide.cn',
+]
+SITE_TIMEOUT = 6
 SIGN_KEY = 'cb808529bae6b6be45ecfab29a4889bc'
 UA = ('Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 '
       '(KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36')
@@ -22,9 +39,9 @@ PAGE_SIZE = 48
 
 # 搜索精确匹配：服务端按单字/词元模糊检索（搜「风雪同舟」会返回 42 条，
 # 其中只有 1 条真正含完整片名），这里在本地按完整关键词做子串匹配过滤。
-# 可用扩展配置关闭或调整扫描页数：{"exactSearch":false,"exactSearchMaxPages":20}
+# 可用扩展配置关闭或调整扫描页数：{"exactSearch":false,"exactSearchMaxPages":2}
 EXACT_SEARCH = True
-EXACT_SCAN_MAX_PAGES = 20
+EXACT_SCAN_MAX_PAGES = 2     # 服务端通常一页返回全部；最多扫2页，避免串行多次请求
 _EXACT_CACHE = {}   # (home_url, 归一化关键词) -> 已收集的精确匹配结果
 
 ERROR_URL = ('https://sf1-cdn-tos.huoshanstatic.com/obj/media-fe/'
@@ -33,12 +50,15 @@ TAG_RE = re.compile(r'<[^>]*>')
 
 
 class Spider(Spider):
+    _site_idx = 0            # 类级：上次轮询成功的网址下标，跨请求保留
+
     def getName(self):
         return "GoldMedal"
 
     def init(self, extend=''):
-        global EXACT_SEARCH, EXACT_SCAN_MAX_PAGES, SENSITIVE_WORDS_URL, SENSITIVE_WORDS_TTL
+        global EXACT_SEARCH, EXACT_SCAN_MAX_PAGES, SENSITIVE_WORDS_URL, SENSITIVE_WORDS_TTL, SITE_TIMEOUT
         host = DEFAULT_HOST
+        self.hosts = list(HOSTS)     # 默认轮询列表；可被 extend 覆盖
         if extend:
             cfg = extend
             if isinstance(cfg, str):
@@ -47,6 +67,17 @@ class Spider(Spider):
                 except Exception:
                     cfg = {'host': extend}
             if isinstance(cfg, dict):
+                # hosts：自定义轮询列表，支持字符串（逗号分隔）或数组
+                cfg_hosts = cfg.get('hosts') or cfg.get('sites')
+                if isinstance(cfg_hosts, str) and cfg_hosts.strip():
+                    self.hosts = [h.strip().rstrip('/') for h in cfg_hosts.split(',') if h.strip()]
+                elif isinstance(cfg_hosts, (list, tuple)) and cfg_hosts:
+                    self.hosts = [str(h).strip().rstrip('/') for h in cfg_hosts if str(h).strip()]
+                # timeout：自定义单站超时秒数
+                try:
+                    SITE_TIMEOUT = max(1, min(60, int(cfg.get('siteTimeout', SITE_TIMEOUT))))
+                except Exception:
+                    pass
                 host = str(cfg.get('host') or cfg.get('ext') or host).strip() or host
                 if 'exactSearch' in cfg:
                     EXACT_SEARCH = bool(cfg.get('exactSearch'))
@@ -55,6 +86,7 @@ class Spider(Spider):
                         int(cfg.get('exactSearchMaxPages', EXACT_SCAN_MAX_PAGES))))
                 except Exception:
                     pass
+                old_words_url = SENSITIVE_WORDS_URL
                 if 'sensitiveWordsUrl' in cfg:
                     url = str(cfg.get('sensitiveWordsUrl') or '').strip()
                     if url:
@@ -65,7 +97,9 @@ class Spider(Spider):
                 except Exception:
                     pass
                 _EXACT_CACHE.clear()
-                _SENSITIVE_CACHE.update({'at': 0, 'words': None})
+                # 只在词库地址确实变更时才失效缓存；否则每次 init 都清空会导致反复下载
+                if SENSITIVE_WORDS_URL != old_words_url:
+                    _SENSITIVE_CACHE.update({'at': 0, 'words': None})
         host = host.rstrip('/')
         if host and not host.startswith('http'):
             host = 'http://' + host
@@ -98,21 +132,36 @@ class Spider(Spider):
         source = query + ('&' if query else '') + 'key=' + SIGN_KEY + '&t=' + ts
         md5_hex = hashlib.md5(source.encode('utf-8')).hexdigest()
         sign = hashlib.sha1(md5_hex.encode('utf-8')).hexdigest()
-        url = self.api_base + path + (('?' + query) if query else '')
-        headers = {
-            'User-Agent': self.ua,
-            'Accept': 'application/json',
-            'Referer': referer or self.home_url,
-            'client-type': '1',
-            'sign': sign,
-            't': ts,
-            'deviceId': self.device_id,
-        }
-        res = requests.get(url, headers=headers, timeout=15, verify=False)
-        data = res.json()
-        if int(data.get('code') or 0) != 200:
-            raise RuntimeError('api %s code=%s msg=%s' % (path, data.get('code'), data.get('msg')))
-        return data.get('data') or {}
+
+        hosts = getattr(self, 'hosts', None) or HOSTS
+        count = len(hosts)
+        last_err = None
+        # 从上次成功的站开始轮换；每站超时 SITE_TIMEOUT 秒，失败自动切下一个
+        for offset in range(count):
+            idx = (self.__class__._site_idx + offset) % count
+            host = hosts[idx].rstrip('/')
+            url = host + '/api/mw-movie' + path + (('?' + query) if query else '')
+            headers = {
+                'User-Agent': self.ua,
+                'Accept': 'application/json',
+                'Referer': referer or (host + '/'),
+                'client-type': '1',
+                'sign': sign,
+                't': ts,
+                'deviceId': self.device_id,
+            }
+            try:
+                res = _SESSION.get(url, headers=headers, timeout=SITE_TIMEOUT, verify=False)
+                data = res.json()
+                if int(data.get('code') or 0) != 200:
+                    raise RuntimeError('code=%s msg=%s' % (data.get('code'), data.get('msg')))
+                self.__class__._site_idx = idx      # 记住成功的站，下次优先用它
+                return data.get('data') or {}
+            except Exception as exc:
+                last_err = exc
+                print('[goldmedal] 站点 %s 不可用(%s)，切换下一个' % (host, str(exc)[:60]))
+                continue
+        raise RuntimeError('全部 %d 个网址均失败: %s' % (count, str(last_err)[:100]))
 
     # ------------------------------------------------------------------
     # 通用工具
@@ -483,7 +532,7 @@ _original_searchContent = Spider.searchContent
 # 默认词库：https://ysjtv.dedyn.io/json1/敏感词js.txt
 # 扩展配置可覆盖：{"sensitiveWordsUrl":"...","sensitiveWordsTtl":3600}
 SENSITIVE_WORDS_URL = 'https://ysjtv.dedyn.io/json1/敏感词js.txt'
-SENSITIVE_WORDS_TTL = 3600          # 缓存 1 小时（秒）
+SENSITIVE_WORDS_TTL = 3600          # 兼容旧配置；实际改为「加载成功后永久缓存」，仅失败时60秒冷却重试
 FALLBACK_FILTER_KEYWORDS = []      # 远程不可用时兜底，默认为空（不过滤）
 _SENSITIVE_CACHE = {'at': 0, 'words': None}
 
@@ -504,25 +553,31 @@ def _parse_sensitive_words(text):
     return [w.strip() for w in re.split(r'[,，\r\n]+', raw) if w.strip()]
 
 def get_filter_keywords():
+    """首次使用时从远程下载一次，之后常驻内存缓存，不再联网、不落地磁盘。
+    仅当首次下载失败时按 60 秒冷却重试，成功后永久复用。"""
     now = time.time()
     cache = _SENSITIVE_CACHE
-    if cache['words'] is not None and now - cache['at'] < SENSITIVE_WORDS_TTL:
+    # 已成功加载：直接返回内存缓存，这是绝大多数调用走的路径
+    if cache['words'] is not None:
         return cache['words']
+    # 上次失败：60 秒冷却期内用兜底词表，避免每次过滤都重试
+    if cache['at'] and now - cache['at'] < 60:
+        return list(FALLBACK_FILTER_KEYWORDS)
     try:
-        resp = requests.get(SENSITIVE_WORDS_URL, headers={
+        resp = _SESSION.get(SENSITIVE_WORDS_URL, headers={
             'User-Agent': UA, 'Accept': 'text/plain,*/*'
         }, timeout=12, verify=False)
         resp.encoding = 'utf-8'
         words = _parse_sensitive_words(resp.text)
         cache['at'] = now
         cache['words'] = words
-        print('[goldmedal] 远程敏感词加载成功: %d 条' % len(words))
+        print('[goldmedal] 远程敏感词首次加载成功: %d 条（常驻内存，不再下载）' % len(words))
+        return words
     except Exception as exc:
-        # 加载失败时短暂使用兜底词表，1 分钟后重试，避免每次过滤都请求
-        cache['at'] = now - SENSITIVE_WORDS_TTL + 60
-        cache['words'] = list(FALLBACK_FILTER_KEYWORDS)
+        # 只有失败才记时间，用于 60 秒冷却重试；成功后再不检查时间
+        cache['at'] = now
         print('[goldmedal] 远程敏感词加载失败: %s: %s' % (type(exc).__name__, exc))
-    return cache['words']
+        return list(FALLBACK_FILTER_KEYWORDS)
 
 
 # 配置需要精确过滤的电影名（完全匹配）
@@ -593,65 +648,37 @@ def _is_exact_match(vod_name, word):
 # 重写 searchContent 方法
 def new_searchContent(self, key, quick, page='1'):
     word = str(key or '').strip()
-    if not word:
-        return _original_searchContent(self, key, quick, page)
-
-    if not EXACT_SEARCH:
-        result = _original_searchContent(self, key, quick, page)
-        if 'list' in result:
-            result['list'] = filter_video_list(result['list'])
-        return result
-
     pg = self._to_page(page)
-    cache_key = (self.home_url, _search_norm(word))
-    state = _EXACT_CACHE.get(cache_key)
-    if not state:
-        state = {'items': [], 'seen': set(), 'next_page': 1,
-                 'server_pages': 1, 'exhausted': False}
-        if len(_EXACT_CACHE) > 30:
-            _EXACT_CACHE.clear()
-        _EXACT_CACHE[cache_key] = state
+    if not word:
+        return self._empty_page(pg)
 
-    # 按需向后翻服务端页，直到凑够当前客户端页需要的条目数
-    needed = pg * PAGE_SIZE
-    while len(state['items']) < needed and not state['exhausted']:
-        sp = state['next_page']
-        if sp > min(EXACT_SCAN_MAX_PAGES, state['server_pages']):
-            state['exhausted'] = True
-            break
+    # 直接请求服务端当前页，再在本地做精确匹配 + 敏感词过滤。
+    # 旧实现用 _EXACT_CACHE 跨请求缓存搜索进度（next_page/exhausted），
+    # 一旦某次请求失败或命中边界就会把「已搜完/结果为空」状态固化，
+    # 导致同一个词之后再搜永远返回空。改为无状态，从根本上避免卡死。
+    data = None
+    for attempt in range(2):   # 网络抖动时重试一次
         try:
-            data = self._api_search(word, sp)
+            data = self._api_search(word, pg)
+            break
         except Exception as exc:
-            self._log_err('exactSearch key=%s pg=%s' % (word, sp), exc)
-            state['exhausted'] = True
-            break
-        state['next_page'] = sp + 1
-        state['server_pages'] = max(1, int(data.get('pagecount') or 1))
-        batch = data.get('list') or []
-        if not batch:
-            state['exhausted'] = True
-            break
-        for item in batch:
-            if not _is_exact_match(item.get('vod_name'), word):
-                continue
-            uid = item.get('vod_id') or item.get('vod_play_url') or item.get('vod_name')
-            if uid in state['seen']:
-                continue
-            state['seen'].add(uid)
-            state['items'].append(item)
-        if sp >= state['server_pages']:
-            state['exhausted'] = True
+            self._log_err('searchContent key=%s pg=%s try=%s' % (word, pg, attempt + 1), exc)
+    if data is None:
+        return self._empty_page(pg)
 
-    total = len(state['items'])
-    start = (pg - 1) * PAGE_SIZE
-    pagecount = (max(1, (total + PAGE_SIZE - 1) // PAGE_SIZE)
-                 if state['exhausted'] else pg + 1)
+    raw_list = data.get('list') or []
+    # 精确匹配优先：标题须完整包含关键词（去空白、忽略大小写）
+    exact_list = ([x for x in raw_list if _is_exact_match(x.get('vod_name'), word)]
+                  if EXACT_SEARCH else raw_list)
+    final_list = filter_video_list(exact_list)
+    print('[goldmedal] 搜索[%s] 第%s页: 服务端%d条 -> 精确%d条 -> 过滤后%d条'
+          % (word, pg, len(raw_list), len(exact_list), len(final_list)))
     return {
-        'list': filter_video_list(state['items'][start:start + PAGE_SIZE]),
+        'list': final_list,
         'page': pg,
-        'pagecount': pagecount,
+        'pagecount': max(1, int(data.get('pagecount') or 1)),
         'limit': PAGE_SIZE,
-        'total': total,
+        'total': max(1, int(data.get('total') or len(final_list))),
     }
 
 # 应用猴子补丁
